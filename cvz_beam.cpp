@@ -1,5 +1,3 @@
-// The score is 92670.
-
 #include <bits/stdc++.h>
 using namespace std;
 using Clock = chrono::steady_clock;
