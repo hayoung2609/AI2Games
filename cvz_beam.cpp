@@ -2,9 +2,9 @@
 using namespace std;
 using Clock = chrono::steady_clock;
 
-static const int       MAXN      = 100;           // 사람/좀비 수는 100 미만
-static const double    ASH_SPEED = 1000.0;        // Ash가 한 턴에 이동하는 거리
-static const double    ZOM_SPEED = 400.0;          // 좀비가 한 턴에 이동하는 거리
+static const int       MAXN      = 100;
+static const double    ASH_SPEED = 1000.0;
+static const double    ZOM_SPEED = 400.0;
 static const long long RANGE2    = 2000LL * 2000LL; // 사정거리(2000)의 제곱 — 거리 비교는 항상 제곱으로
 static long long fibSum[MAXN + 1];
 
@@ -24,10 +24,10 @@ static void initFib() {
 
 struct State {
     int ax, ay;                         // Ash의 현재 좌표
-    int hn;                             // 생존한 사람 수
+    int hn;                             // human number
     int hx[MAXN], hy[MAXN];             // 생존한 사람들의 좌표
-    int zn;                             // 생존한 좀비 수
-    int zx[MAXN], zy[MAXN];             // 생존한 좀비들의 좌표 (항상 "이번 턴 phase 1 이후" 기준)
+    int zn;                             // zombie number
+    int zx[MAXN], zy[MAXN];             // 생존한 좀비들의 좌표
     long long score;                    // 게임 시작부터 지금까지 누적 점수
     int status;                         // 게임 상태, 0 = 진행 중, 1 = 승리, -1 = 패배(전멸)
 };
@@ -38,7 +38,8 @@ static inline long long d2(int x1, int y1, int x2, int y2) {
     return dx * dx + dy * dy;
 }
 
-// 한 턴에 도착할 수 있으면 목표 위치에 바로 가고, 못 가면 목표 방향으로 한 턴 이동 거리만큼만 
+// (x, y)에서 한 턴에 도착할 수 있으면 목표 위치(tx, ty)에 바로 가고, 멀리 있다면 목표 방향으로 한 턴 이동 거리만큼만 
+// speed 한걸음, 보폭
 static inline void moveTowards(int &x, int &y, int tx, int ty, double speed) {
     long long dist2 = d2(x, y, tx, ty);
     if ((double)dist2 <= speed * speed) {
@@ -50,14 +51,14 @@ static inline void moveTowards(int &x, int &y, int tx, int ty, double speed) {
     y = (int)floor(y + speed * (ty - y) / dist);
 }
 
-// phase 1: 모든 좀비가 "가장 가까운 사람(Ash 포함)" 쪽으로 400만큼 이동
+// phase 1: 모든 좀비가 가장 가까운 사람(Ash 포함) 쪽으로 400만큼 이동
 // 거리가 같으면 먼저 본 id가 작은 사람이 bestDist
 static void moveZombies(State &s) {
     for (int i = 0; i < s.zn; i++) {
-        int targetX = s.ax, targetY = s.ay;                 // 기본 타깃 = Ash
-        long long bestDist = d2(s.zx[i], s.zy[i], s.ax, s.ay);
+        int targetX = s.ax, targetY = s.ay;                
+        long long bestDist = d2(s.zx[i], s.zy[i], s.ax, s.ay);  // 기본 타깃 = Ash와의 거리 계산
         for (int j = 0; j < s.hn; j++) {
-            long long dist = d2(s.zx[i], s.zy[i], s.hx[j], s.hy[j]);
+            long long dist = d2(s.zx[i], s.zy[i], s.hx[j], s.hy[j]); // 가까운 생존자 찾기
             if (dist < bestDist) {
                 bestDist = dist;
                 targetX = s.hx[j]; targetY = s.hy[j];
@@ -93,32 +94,33 @@ static void simulate(State &s, int tx, int ty) {
         for (int j = 0; j < s.zn; j++) {
             if (s.zx[j] == s.hx[i] && s.zy[j] == s.hy[i]) { eaten = true; break; }
         }
-        if (!eaten) { s.hx[w] = s.hx[i]; s.hy[w] = s.hy[i]; w++; }
+        if (!eaten) { s.hx[w] = s.hx[i]; s.hy[w] = s.hy[i]; w++; }   
     }
-    s.hn = w;
+    s.hn = w;   // update hn
 
     // --- 승패 판정 ---
     if (s.hn == 0) { s.status = -1; s.score = 0; return; }  // 전멸 = 이 판은 0점
     if (s.zn == 0) { s.status =  1; return; }                // 좀비 전멸 = 승리
 
-    moveZombies(s);
+    moveZombies(s);     // next turn
 }
+
 
 static int genMoves(const State &s, int *moveX, int *moveY) {
     static pair<long long, int> dist[MAXN];
     int n = 0;
 
-    // (1) 제자리 — Ash가 움직이지 않는 것도 합법적인 수다
+    // (1) 제자리 — Ash가 움직이지 않는 것도 합법적인 수
     moveX[n] = s.ax; moveY[n] = s.ay; n++;
 
-    // (2) 가장 가까운 좀비 최대 10마리를 향해 직진
+    // (2) 가장 가까운 좀비가 10마리보다 적으면 좀비를 향해서 직진
     int kz = min(s.zn, 10);
     for (int i = 0; i < s.zn; i++) dist[i] = {d2(s.ax, s.ay, s.zx[i], s.zy[i]), i};
-    partial_sort(dist, dist + kz, dist + s.zn);
+    partial_sort(dist, dist + kz, dist + s.zn);     // 앞에서 k개만큼만 정렬 (첫, 첫+k, 끝)
     int nearZombie[10];
     for (int i = 0; i < kz; i++) {
-        nearZombie[i] = dist[i].second;
-        moveX[n] = s.zx[nearZombie[i]]; moveY[n] = s.zy[nearZombie[i]]; n++;
+        nearZombie[i] = dist[i].second;     // zombie index
+        moveX[n] = s.zx[nearZombie[i]]; moveY[n] = s.zy[nearZombie[i]]; n++;    // 좀비들의 좌표를 후보로 넣음
     }
 
     // (3) 가까운 좀비 4마리끼리의 쌍 중점 — 한 턴에 2마리를 동시에 잡으려는 시도
@@ -149,7 +151,7 @@ static double evaluate(const State &s) {
     double value = (double)s.score;
     if (s.status == 1) return value;       // 이미 승리했다면 점수가 확정이다
 
-    int doomed = 0;
+    int doomed = 0;     // 못살리는 사람
     for (int i = 0; i < s.hn; i++) {
         long long bestZombieDist2 = LLONG_MAX;
         int bestZombie = -1;
