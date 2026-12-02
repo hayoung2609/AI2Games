@@ -153,30 +153,30 @@ static double evaluate(const State &s) {
 
     int doomed = 0;     // 못살리는 사람
     for (int i = 0; i < s.hn; i++) {
-        long long bestZombieDist2 = LLONG_MAX;
+        long long bestZombieDist2 = LLONG_MAX;      // i에게 가장 가까운 좀비와의 거리^2
         int bestZombie = -1;
-        for (int j = 0; j < s.zn; j++) {
-            long long dist = d2(s.hx[i], s.hy[i], s.zx[j], s.zy[j]);
+        for (int j = 0; j < s.zn; j++) {    // 위협 좀비(생손자 i와 가장 가까운) 갱신
+            long long dist = d2(s.hx[i], s.hy[i], s.zx[j], s.zy[j]);    // 생존자 i와 좀비 j 사이 거리
             if (dist < bestZombieDist2) { bestZombieDist2 = dist; bestZombie = j; }
         }
         if (bestZombie < 0) continue;
 
-        double turnsUntilZombieArrives = sqrt((double)bestZombieDist2) / ZOM_SPEED;
-        double ashToZombie = sqrt((double)d2(s.ax, s.ay, s.zx[bestZombie], s.zy[bestZombie]));
-        double turnsUntilAshCanShoot = max(0.0, ashToZombie - 2000.0) / ASH_SPEED;
+        double turnsUntilZombieArrives = sqrt((double)bestZombieDist2) / ZOM_SPEED;     // 좀비가 도착하기까지 몇 턴 남았는지
+        double ashToZombie = sqrt((double)d2(s.ax, s.ay, s.zx[bestZombie], s.zy[bestZombie]));    // Ash - 해당 Zombie
+        double turnsUntilAshCanShoot = max(0.0, ashToZombie - 2000.0) / ASH_SPEED;      // Ash의 사정거리 안에 좀비가 들기까지 몇 턴
 
         if (turnsUntilAshCanShoot > turnsUntilZombieArrives + 1.0) doomed++;
     }
-    double expectedSurvivors = max(0, s.hn - doomed);
+    double expectedSurvivors = max(0, s.hn - doomed);       // 살릴 수 있는 생존자
 
     value += 10.0 * expectedSurvivors * expectedSurvivors * s.zn;
 
-    // (2) 동점 방지용 아주 작은 보정항: 가장 가까운 좀비 쪽에 붙어 있을수록 조금 더 유리하게
+    // (2) 동점 방지: 가장 가까운 좀비에 감점을 해서 value에 반영
     long long nearest = LLONG_MAX;
     for (int i = 0; i < s.zn; i++) nearest = min(nearest, d2(s.ax, s.ay, s.zx[i], s.zy[i]));
     value -= 0.0005 * sqrt((double)nearest);
 
-    return value;
+    return value;       // score + expect score - penalty
 }
 
 struct Node {
