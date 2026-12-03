@@ -176,7 +176,7 @@ static double evaluate(const State &s) {
     for (int i = 0; i < s.zn; i++) nearest = min(nearest, d2(s.ax, s.ay, s.zx[i], s.zy[i]));
     value -= 0.0005 * sqrt((double)nearest);
 
-    return value;       // score + expect score - penalty
+    return value;       // score + expect score - penalty 
 }
 
 struct Node {
