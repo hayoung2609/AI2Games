@@ -176,7 +176,7 @@ static double evaluate(const State &s) {
     for (int i = 0; i < s.zn; i++) nearest = min(nearest, d2(s.ax, s.ay, s.zx[i], s.zy[i]));
     value -= 0.0005 * sqrt((double)nearest);
 
-    return value;       // score + expect score - penalty 
+    return value;       // score + expect score - penalty
 }
 
 struct Node {
@@ -207,12 +207,12 @@ static void chooseMove(const State &root, double limitMs, int &outX, int &outY) 
         nextLayer.clear();
 
         for (size_t p = 0; p < layer.size(); p++) {
-            if (layer[p].s.status != 0) continue;    // 이미 끝난 상태는 더 펼치지 않는다
+            if (layer[p].s.status != 0) continue;    // win=1, lose=-1 진행X
 
-            int m = genMoves(layer[p].s, moveX, moveY);
+            int m = genMoves(layer[p].s, moveX, moveY);     // Ash가 이동할만한 좌표 넣기
             for (int i = 0; i < m; i++) {
                 Node child;
-                child.s = layer[p].s;
+                child.s = layer[p].s;       // 부모 상태를 복사해서 새로운 자직 노드 생성
                 simulate(child.s, moveX[i], moveY[i]);
                 child.fx = (depth == 1) ? moveX[i] : layer[p].fx;   // 첫 수는 depth 1에서만 갱신
                 child.fy = (depth == 1) ? moveY[i] : layer[p].fy;
@@ -225,19 +225,19 @@ static void chooseMove(const State &root, double limitMs, int &outX, int &outY) 
                 if (child.s.status == 0) nextLayer.push_back(child);
             }
 
-            // anytime: 시간이 끊기는 순간 바로 지금까지의 최선을 반환한다.
-            // (child를 만들 때마다 bestVal을 갱신해 두었으므로 언제 끊겨도 답이 있다)
+            // 시간이 끊기는 순간 바로 지금까지의 최선을 반환한다.
             if (elapsedMs() > limitMs) return;
         }
 
-        if (nextLayer.empty()) break;    // 더 뻗어나갈 상태가 없으면 종료
+        if (nextLayer.empty()) break;    // 다음 상태가 없으면 탐색 종료
 
         if ((int)nextLayer.size() > BEAM_WIDTH) {
             sort(nextLayer.begin(), nextLayer.end(),
-                 [](const Node &a, const Node &b) { return a.val > b.val; });
+                 [](const Node &a, const Node &b) { return a.val > b.val; });       // 점수 높은순으로 줄 세움
 
             int cellCount[8 * 5] = {0};
             vector<Node> picked;
+            // 각 구역별로 4명 이내로 뽑음
             for (size_t i = 0; i < nextLayer.size() && (int)picked.size() < BEAM_WIDTH; i++) {
                 int cx = min(7, nextLayer[i].s.ax / 2000);
                 int cy = min(4, nextLayer[i].s.ay / 2000);
@@ -247,7 +247,7 @@ static void chooseMove(const State &root, double limitMs, int &outX, int &outY) 
                     picked.push_back(nextLayer[i]);
                 }
             }
-            // 격자 제한 때문에 모자라면 점수 순으로 남은 후보를 채운다.
+            // 제한 때문에 모자라면 점수 순으로 남은 후보를 채운다.
             for (size_t i = 0; i < nextLayer.size() && (int)picked.size() < BEAM_WIDTH; i++) {
                 picked.push_back(nextLayer[i]);
             }
@@ -293,7 +293,7 @@ int main() {
             cin >> id >> curX >> curY >> s.zx[i] >> s.zy[i];
         }
 
-        // --- 엔진 검증: 지난 턴 예측과 이번 턴 실제 입력이 일치하는지 확인 ---
+        // 지난 턴 예측과 이번 턴 실제 입력이 일치하는지 확인
         if (hasPrediction) {
             bool match = (predicted.ax == s.ax && predicted.ay == s.ay &&
                           predicted.hn == s.hn && predicted.zn == s.zn);
