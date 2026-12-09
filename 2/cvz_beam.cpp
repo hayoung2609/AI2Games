@@ -1,316 +1,370 @@
+// Clobber - 과제 5: Minimax + Alpha-Beta + Iterative Deepening
+// 빌드: g++ -O2 -std=c++17 -o clobber clobber.cpp
 #include <bits/stdc++.h>
 using namespace std;
 using Clock = chrono::steady_clock;
 
-static const int       MAXN      = 100;
-static const double    ASH_SPEED = 1000.0;
-static const double    ZOM_SPEED = 400.0;
-static const long long RANGE2    = 2000LL * 2000LL; // 사정거리(2000)의 제곱 — 거리 비교는 항상 제곱으로
-static long long fibSum[MAXN + 1];
+const int N = 8;                 // 보드 크기 (8x8)
+const int WIN = 1000000;         // 이겼을 때 점수 — 평가 함수 값보다 훨씬 커야 함
+const double TIME_LIMIT = 120.0; // 턴 제한 150ms, 안전 마진 30ms
+const double FIRST_TIME = 500.0; // 첫 턴 제한 1000ms, perft 출력할 시간까지 넉넉하게
+const int MAX_PLY = 64;          // 탐색 최대 깊이 (killer 배열 크기)
 
-// 뒤쪽 피보나치 누적합을 미리 만들어서 저장.
-static void initFib() {
-    long long a = 1, b = 2, sum = 0;
-    fibSum[0] = 0;
-    for (int k = 1; k <= MAXN; k++) {
-        sum += a;
-        fibSum[k] = sum;
-        if (b < (long long)1e15) {                 // long long 오버플로 방지
-            long long next = a + b;
-            a = b; b = next;
-        }
-    }
-}
+// 평가 함수 가중치 — 선형 결합: eval = sum w_i * f_i (강의 6쪽)
+// 가중치는 진화 알고리즘 (1+1)-ES 로 튜닝함 (Evolutionary Algorithms 강의 16, 21쪽)
+const int W_MOVES = 8;     // f1: 내 합법 수 - 상대 합법 수
+const int W_ACTIVE = 8;    // f2: 움직일 수 있는 내 돌 - 움직일 수 있는 상대 돌
+const int W_SAFE = 5;      // f3: 내 안전한 수 - 상대 안전한 수
+const int W_TARGET = 19;   // f4: 내가 안전하게 잡을 수 있는 상대 돌 - 반대
+const int W_DEFENDED = -14;// f5: 내 옆에 있지만 같은 편이 지켜 주는 상대 돌 - 반대
+
+struct Move { int from, to; };   // 출발 칸, 도착 칸 번호 0..63 (번호 = 행*8 + 열, 0행 = 8번째 줄)
+
+// ---------------- 비트보드 ----------------
+// 64칸을 64비트 정수 하나로 표현. i번 비트가 1 이면 i번 칸에 돌이 있음
+// popcount(1인 비트 개수)로 특징을 한 번에 셀 수 있어서 빠름 (강의 30쪽 ONBITS)
+typedef unsigned long long U64;
+const U64 FILE_A = 0x0101010101010101ULL;   // a열 (각 행의 0번 열)
+const U64 FILE_H = 0x8080808080808080ULL;   // h열 (각 행의 7번 열)
+
+// 모든 돌을 한 칸씩 밀어 놓은 비트보드
+// 좌우로 밀 때는 끝 열 돌이 옆 행으로 넘어가지 않게 먼저 지워 줌
+U64 up(U64 x)    { return x >> 8; }                 // 칸 i -> i-8 (위 행)
+U64 down(U64 x)  { return x << 8; }                 // 칸 i -> i+8 (아래 행)
+U64 left(U64 x)  { return (x & ~FILE_A) >> 1; }     // 칸 i -> i-1 (왼쪽 열)
+U64 right(U64 x) { return (x & ~FILE_H) << 1; }     // 칸 i -> i+1 (오른쪽 열)
+U64 neighbors(U64 x) { return up(x) | down(x) | left(x) | right(x); }  // 상하좌우 옆 칸 전부
+
+int popcount(U64 x) { return __builtin_popcountll(x); }   // 1인 비트 개수 = 돌 개수
+int lowestBit(U64 x) { return __builtin_ctzll(x); }      // 가장 낮은 1 비트의 번호 = 칸 번호
 
 struct State {
-    int ax, ay;                         // Ash의 현재 좌표
-    int hn;                             // human number
-    int hx[MAXN], hy[MAXN];             // 생존한 사람들의 좌표
-    int zn;                             // zombie number
-    int zx[MAXN], zy[MAXN];             // 생존한 좀비들의 좌표
-    long long score;                    // 게임 시작부터 지금까지 누적 점수
-    int status;                         // 게임 상태, 0 = 진행 중, 1 = 승리, -1 = 패배(전멸)
+    U64 w, b;                    // 흰 돌 위치, 검은 돌 위치
+
+    U64 pieces(char player) const { return player == 'w' ? w : b; }
+
+    // forward model 1: player 가 둘 수 있는 모든 수를 moves 에 넣고 개수 반환
+    int legalMoves(char player, Move moves[]) const {
+        U64 my = pieces(player), opp = (player == 'w') ? b : w;
+        U64 movable = my & neighbors(opp);       // 옆에 상대 돌이 있는 내 돌만 움직일 수 있음
+        int cnt = 0;
+        while (movable) {
+            int i = lowestBit(movable);          // 움직일 내 돌 하나 꺼냄
+            movable &= movable - 1;              // 꺼낸 비트는 지움
+            U64 targets = neighbors(1ULL << i) & opp;   // 이 돌 옆의 상대 돌 = 잡을 수 있는 돌
+            while (targets) {
+                int j = lowestBit(targets);
+                targets &= targets - 1;
+                moves[cnt++] = {i, j};           // i 에서 j 로 가서 잡는 수
+            }
+        }
+        return cnt;
+    }
+
+    // forward model 2: 강의의 s.apply(move) — 원래 상태는 그대로 두고 새 상태를 만들어 반환
+    State apply(const Move &m) const {
+        State s = *this;
+        U64 from = 1ULL << m.from, to = 1ULL << m.to;
+        if (s.w & from) { s.w ^= from | to; s.b &= ~to; }   // 흰 돌이 이동, 도착 칸 검은 돌 제거
+        else            { s.b ^= from | to; s.w &= ~to; }   // 검은 돌이 이동, 도착 칸 흰 돌 제거
+        return s;
+    }
 };
 
-// 두 점 사이 거리의 제곱 (sqrt를 쓰지 않아 빠르고 오차가 없다)
-static inline long long d2(int x1, int y1, int x2, int y2) {
-    long long dx = x1 - x2, dy = y1 - y2;
-    return dx * dx + dy * dy;
+char ME, OPP;                    // 내 색, 상대 색 ('w' 또는 'b')
+
+// ---------------- 좌표 변환 (체스 표기 "e2e3") ----------------
+// 칸 번호 -> "e2" 같은 이름. 0행이 8번째 줄이므로 줄 번호 = N - 행
+string sqName(int i) {
+    int r = i / N, c = i % N;
+    string s;
+    s += char('a' + c);
+    s += char('0' + (N - r));
+    return s;
+}
+string moveName(const Move &m) { return sqName(m.from) + sqName(m.to); }   // "출발칸도착칸"
+
+// ---------------- 평가 함수 ----------------
+// 특징 1 (f1): 합법 수 개수 차이
+// 특징 2 (f2): "살아있는" 돌(옆에 상대 돌이 있는 돌) 개수 차이
+//              옆에 상대 돌이 없는 돌은 다시는 못 움직이므로 쓸모가 없음
+// 특징 3 (f3): "안전한 수" 개수 차이
+//              안전한 수 = 잡은 뒤 도착 칸 옆에 다른 상대 돌이 없어서 바로 다시 잡히지 않는 수
+// 특징 4 (f4): "안전한 목표" 돌 개수 차이
+//              안전한 목표 = 같은 편 이웃이 없고 내 돌 옆에 있는 상대 돌
+//              (f3 은 그런 수의 개수, f4 는 그런 상대 돌의 개수)
+// 특징 5 (f5): "지켜지는 목표" 돌 개수 차이
+//              지켜지는 목표 = 내 돌 옆에 있지만 같은 편 이웃도 있는 상대 돌
+//              잡으면 다시 잡힐 수 있으므로 가중치가 음수
+
+// 한 쪽(my) 기준으로 다섯 특징을 셈. 상대 기준은 my, opp 를 바꿔서 한 번 더 부름
+void features(U64 my, U64 opp, int &moves, int &active, int &safe, int &target, int &defended) {
+    // 합법 수 = 방향마다 "그 방향 옆에 상대 돌이 있는 내 돌" 수의 합
+    moves = popcount(my & down(opp)) + popcount(my & up(opp))
+          + popcount(my & right(opp)) + popcount(my & left(opp));
+    active = popcount(my & neighbors(opp));   // 옆에 상대 돌이 하나라도 있는 내 돌
+    U64 safeTarget = opp & ~neighbors(opp);   // 같은 편 이웃이 없는 상대 돌 (잡아도 반격 못 함)
+    safe = popcount(my & down(safeTarget)) + popcount(my & up(safeTarget))
+         + popcount(my & right(safeTarget)) + popcount(my & left(safeTarget));
+    target = popcount(safeTarget & neighbors(my));                // 그중 내 돌 옆에 있는 것
+    defended = popcount(opp & neighbors(opp) & neighbors(my));    // 내 돌 옆이지만 같은 편이 붙어 있는 것
 }
 
-// (x, y)에서 한 턴에 도착할 수 있으면 목표 위치(tx, ty)에 바로 가고, 멀리 있다면 목표 방향으로 한 턴 이동 거리만큼만 
-// speed 한걸음, 보폭
-static inline void moveTowards(int &x, int &y, int tx, int ty, double speed) {
-    long long dist2 = d2(x, y, tx, ty);
-    if ((double)dist2 <= speed * speed) {
-        x = tx; y = ty;
-        return;
+// 항상 "나(ME)" 기준 점수. 클수록 나에게 좋음
+int evaluate(const State &s) {
+    int myMoves, myActive, mySafe, myTarget, myDef, oppMoves, oppActive, oppSafe, oppTarget, oppDef;
+    features(s.pieces(ME), s.pieces(OPP), myMoves, myActive, mySafe, myTarget, myDef);
+    features(s.pieces(OPP), s.pieces(ME), oppMoves, oppActive, oppSafe, oppTarget, oppDef);
+    int f1 = myMoves - oppMoves;
+    int f2 = myActive - oppActive;
+    int f3 = mySafe - oppSafe;
+    int f4 = myTarget - oppTarget;
+    int f5 = myDef - oppDef;
+    return W_MOVES * f1 + W_ACTIVE * f2 + W_SAFE * f3 + W_TARGET * f4 + W_DEFENDED * f5;
+}
+
+// ---------------- (1) perft ----------------
+// depth 수만큼 뒀을 때 나올 수 있는 모든 수순의 개수 — forward model 검증용
+long long perft(const State &s, char player, int depth) {
+    Move moves[256];
+    int n = s.legalMoves(player, moves);
+    if (depth == 1) return n;                        // 마지막 깊이는 합법 수 개수만 세면 됨
+    char next = (player == 'w') ? 'b' : 'w';
+    long long total = 0;
+    for (int i = 0; i < n; i++) total += perft(s.apply(moves[i]), next, depth - 1);
+    return total;
+}
+
+// ---------------- (1) 기본 Minimax (alpha-beta 없음) ----------------
+// 강의 5쪽 의사코드 그대로. MAX = 나, MIN = 상대
+// 둘 수가 없는 쪽이 짐 (terminal). ply 를 더하고 빼서 빨리 이기는 수 / 늦게 지는 수를 고름
+int minimax(const State &s, bool isMax, int depth, int ply) {
+    Move moves[256];
+    char player = isMax ? ME : OPP;
+    int n = s.legalMoves(player, moves);
+    if (n == 0) return isMax ? -WIN + ply : WIN - ply;   // 내 차례에 수가 없으면 패배, 상대면 승리
+    if (depth == 0) return evaluate(s);
+
+    if (isMax) {
+        int score = -2 * WIN;
+        for (int i = 0; i < n; i++) {
+            int value = minimax(s.apply(moves[i]), false, depth - 1, ply + 1);
+            if (value > score) score = value;            // 나는 최댓값을 고름
+        }
+        return score;
+    } else {
+        int score = 2 * WIN;
+        for (int i = 0; i < n; i++) {
+            int value = minimax(s.apply(moves[i]), true, depth - 1, ply + 1);
+            if (value < score) score = value;            // 상대는 최솟값을 고름
+        }
+        return score;
     }
-    double dist = sqrt((double)dist2);
-    x = (int)floor(x + speed * (tx - x) / dist);
-    y = (int)floor(y + speed * (ty - y) / dist);
 }
 
-// phase 1: 모든 좀비가 가장 가까운 사람(Ash 포함) 쪽으로 400만큼 이동
-// 거리가 같으면 먼저 본 id가 작은 사람이 bestDist
-static void moveZombies(State &s) {
-    for (int i = 0; i < s.zn; i++) {
-        int targetX = s.ax, targetY = s.ay;                
-        long long bestDist = d2(s.zx[i], s.zy[i], s.ax, s.ay);  // 기본 타깃 = Ash와의 거리 계산
-        for (int j = 0; j < s.hn; j++) {
-            long long dist = d2(s.zx[i], s.zy[i], s.hx[j], s.hy[j]); // 가까운 생존자 찾기
-            if (dist < bestDist) {
-                bestDist = dist;
-                targetX = s.hx[j]; targetY = s.hy[j];
+// ---------------- 시간 관리 ----------------
+Clock::time_point turnStart;     // 이번 턴 입력을 다 읽은 시각
+double timeLimit;                // 이번 턴에 쓸 수 있는 시간 (ms)
+const int TIMEOUT = 1;           // 시간 초과 때 던지는 예외 값 (강의 16쪽: 예외로 깊은 재귀를 한 번에 빠져나옴)
+long long nodes;                 // 이번 턴에 방문한 노드 수 (디버깅용)
+
+double elapsed() { return chrono::duration<double, milli>(Clock::now() - turnStart).count(); }
+
+// ---------------- (5) Killer heuristic ----------------
+// 강의 18쪽: 깊이(ply)마다 컷오프를 낸 수 2개를 기억해 두고 형제 노드에서 먼저 시도
+Move killer[MAX_PLY][2];
+
+bool sameMove(const Move &a, const Move &b) { return a.from == b.from && a.to == b.to; }
+
+// 컷오프를 낸 수 저장 — 새 킬러가 첫째, 원래 첫째는 둘째로 밀림
+void storeKiller(int ply, const Move &m) {
+    if (sameMove(killer[ply][0], m)) return;   // 이미 첫째 킬러면 그대로
+    killer[ply][1] = killer[ply][0];
+    killer[ply][0] = m;
+}
+
+// 킬러 수가 이 상태에서도 합법이면 맨 앞으로 옮김 (합법 수 목록에 있는지 확인 = 합법성 검사)
+void orderMoves(Move moves[], int n, int ply) {
+    int front = 0;
+    for (int k = 0; k < 2; k++) {
+        for (int i = front; i < n; i++) {
+            if (sameMove(moves[i], killer[ply][k])) {
+                swap(moves[i], moves[front]);
+                front++;
+                break;
             }
         }
-        moveTowards(s.zx[i], s.zy[i], targetX, targetY, ZOM_SPEED);
     }
 }
 
-static void simulate(State &s, int tx, int ty) {
-    // phase 2: Ash 이동 
-    moveTowards(s.ax, s.ay, tx, ty, ASH_SPEED);
+// ---------------- (2) Alpha-Beta (fail-hard) ----------------
+// 강의 9쪽 의사코드. template 대신 bool isMax 로 MAX/MIN 구분
+// alpha = 내가 보장받는 최소 점수, beta = 상대가 허락하는 최대 점수
+int alphabeta(const State &s, bool isMax, int alpha, int beta, int depth, int ply) {
+    nodes++;
+    if ((nodes & 255) == 0 && elapsed() > timeLimit) throw TIMEOUT;   // 256 노드마다 시간 확인
 
-    // phase 3: 사정거리(2000) 안의 좀비를 모두 제거하고 점수를 더한다
-    int killed = 0, w = 0;                     // w는 살아남은 좀비 수 기록
-    int survivorsBefore = s.hn;                     // 사격 시점의 생존자 수
-    for (int i = 0; i < s.zn; i++) {
-        if (d2(s.ax, s.ay, s.zx[i], s.zy[i]) <= RANGE2) {
-            killed++;
-        } else {
-            s.zx[w] = s.zx[i]; s.zy[w] = s.zy[i]; w++;   // 순서를 유지하며 생존 좀비만 압축
+    Move moves[256];
+    char player = isMax ? ME : OPP;
+    int n = s.legalMoves(player, moves);
+    if (n == 0) return isMax ? -WIN + ply : WIN - ply;   // terminal
+    if (depth == 0) return evaluate(s);
+
+    orderMoves(moves, n, ply);                            // 킬러 수부터 보면 컷오프가 빨리 남
+
+    if (isMax) {
+        for (int i = 0; i < n; i++) {
+            int value = alphabeta(s.apply(moves[i]), false, alpha, beta, depth - 1, ply + 1);
+            if (value >= beta) { storeKiller(ply, moves[i]); return beta; }  // beta-cutoff: 상대가 이 가지를 안 고름
+            if (value > alpha) alpha = value;                                // alpha 가 minimax 의 max 역할
         }
-    }
-    s.zn = w;
-    if (killed > 0) {
-        s.score += 10LL * survivorsBefore * survivorsBefore * fibSum[killed];
-    }
-
-    // phase 4: 좀비와 같은 좌표에 있는 사람은 잡아먹힌다
-    w = 0;
-    for (int i = 0; i < s.hn; i++) {
-        bool eaten = false;
-        for (int j = 0; j < s.zn; j++) {
-            if (s.zx[j] == s.hx[i] && s.zy[j] == s.hy[i]) { eaten = true; break; }
+        return alpha;
+    } else {
+        for (int i = 0; i < n; i++) {
+            int value = alphabeta(s.apply(moves[i]), true, alpha, beta, depth - 1, ply + 1);
+            if (value <= alpha) { storeKiller(ply, moves[i]); return alpha; } // alpha-cutoff: 내가 이 가지를 안 고름
+            if (value < beta) beta = value;                                   // beta 가 minimax 의 min 역할
         }
-        if (!eaten) { s.hx[w] = s.hx[i]; s.hy[w] = s.hy[i]; w++; }   
+        return beta;
     }
-    s.hn = w;   // update hn
-
-    // --- 승패 판정 ---
-    if (s.hn == 0) { s.status = -1; s.score = 0; return; }  // 전멸 = 이 판은 0점
-    if (s.zn == 0) { s.status =  1; return; }                // 좀비 전멸 = 승리
-
-    moveZombies(s);     // next turn
 }
 
+// 루트: 내 수마다 alphabeta 를 돌려 가장 좋은 수의 위치(bestIndex)를 찾음
+Move rootBest;   // 이번 반복에서 지금까지 끝까지 본 루트 수 중 최선 (시간 초과 대비용)
 
-static int genMoves(const State &s, int *moveX, int *moveY) {
-    static pair<long long, int> dist[MAXN];
-    int n = 0;
-
-    // (1) 제자리 — Ash가 움직이지 않는 것도 합법적인 수
-    moveX[n] = s.ax; moveY[n] = s.ay; n++;
-
-    // (2) 가장 가까운 좀비가 10마리보다 적으면 좀비를 향해서 직진
-    int kz = min(s.zn, 10);
-    for (int i = 0; i < s.zn; i++) dist[i] = {d2(s.ax, s.ay, s.zx[i], s.zy[i]), i};
-    partial_sort(dist, dist + kz, dist + s.zn);     // 앞에서 k개만큼만 정렬 (첫, 첫+k, 끝)
-    int nearZombie[10];
-    for (int i = 0; i < kz; i++) {
-        nearZombie[i] = dist[i].second;     // zombie index
-        moveX[n] = s.zx[nearZombie[i]]; moveY[n] = s.zy[nearZombie[i]]; n++;    // 좀비들의 좌표를 후보로 넣음
+int searchRoot(const State &s, Move moves[], int n, int depth, int &bestIndex) {
+    int alpha = -2 * WIN, beta = 2 * WIN;
+    bestIndex = 0;
+    for (int i = 0; i < n; i++) {
+        int value = alphabeta(s.apply(moves[i]), false, alpha, beta, depth - 1, 1);
+        if (value > alpha) { alpha = value; bestIndex = i; rootBest = moves[i]; }
     }
-
-    // (3) 가까운 좀비 4마리끼리의 쌍 중점 — 한 턴에 2마리를 동시에 잡으려는 시도
-    //     (피보나치 배율 보너스를 노리는 수)
-    int kp = min(kz, 4);
-    for (int i = 0; i < kp; i++) {
-        for (int j = i + 1; j < kp; j++) {
-            moveX[n] = (s.zx[nearZombie[i]] + s.zx[nearZombie[j]]) / 2;
-            moveY[n] = (s.zy[nearZombie[i]] + s.zy[nearZombie[j]]) / 2;
-            n++;
-        }
-    }
-
-    // (4) 가장 가까운 사람 최대 5명을 향해 직진 — 구조하러 가는 수
-    int kh = min(s.hn, 5);
-    for (int i = 0; i < s.hn; i++) dist[i] = {d2(s.ax, s.ay, s.hx[i], s.hy[i]), i};
-    partial_sort(dist, dist + kh, dist + s.hn);
-    for (int i = 0; i < kh; i++) {
-        int j = dist[i].second;
-        moveX[n] = s.hx[j]; moveY[n] = s.hy[j]; n++;
-    }
-
-    return n;
+    return alpha;
 }
 
-static double evaluate(const State &s) {
-    if (s.status == -1) return -1e18;      // 전멸은 절대 선택하면 안 되므로 최하값
-    double value = (double)s.score;
-    if (s.status == 1) return value;       // 이미 승리했다면 점수가 확정이다
-
-    int doomed = 0;     // 못살리는 사람
-    for (int i = 0; i < s.hn; i++) {
-        long long bestZombieDist2 = LLONG_MAX;      // i에게 가장 가까운 좀비와의 거리^2
-        int bestZombie = -1;
-        for (int j = 0; j < s.zn; j++) {    // 위협 좀비(생손자 i와 가장 가까운) 갱신
-            long long dist = d2(s.hx[i], s.hy[i], s.zx[j], s.zy[j]);    // 생존자 i와 좀비 j 사이 거리
-            if (dist < bestZombieDist2) { bestZombieDist2 = dist; bestZombie = j; }
-        }
-        if (bestZombie < 0) continue;
-
-        double turnsUntilZombieArrives = sqrt((double)bestZombieDist2) / ZOM_SPEED;     // 좀비가 도착하기까지 몇 턴 남았는지
-        double ashToZombie = sqrt((double)d2(s.ax, s.ay, s.zx[bestZombie], s.zy[bestZombie]));    // Ash - 해당 Zombie
-        double turnsUntilAshCanShoot = max(0.0, ashToZombie - 2000.0) / ASH_SPEED;      // Ash의 사정거리 안에 좀비가 들기까지 몇 턴
-
-        if (turnsUntilAshCanShoot > turnsUntilZombieArrives + 1.0) doomed++;
-    }
-    double expectedSurvivors = max(0, s.hn - doomed);       // 살릴 수 있는 생존자
-
-    value += 10.0 * expectedSurvivors * expectedSurvivors * s.zn;
-
-    // (2) 동점 방지: 가장 가까운 좀비에 감점을 해서 value에 반영
-    long long nearest = LLONG_MAX;
-    for (int i = 0; i < s.zn; i++) nearest = min(nearest, d2(s.ax, s.ay, s.zx[i], s.zy[i]));
-    value -= 0.0005 * sqrt((double)nearest);
-
-    return value;       // score + expect score - penalty
+// ---------------- (2) 정적 분석으로 기본 깊이 정하기 ----------------
+// 강의 14쪽의 "ifology". 합법 수가 많을수록(분기 수가 클수록) 얕게 탐색
+// 값은 CodinGame 서버 로그를 보고 기본 깊이가 시간 안에 끝나도록 맞춤
+int staticDepth(const State &s) {
+    Move tmp[256];
+    int b = s.legalMoves(ME, tmp) + s.legalMoves(OPP, tmp);   // 양쪽 합법 수
+    if (b > 100) return 3;
+    if (b > 60)  return 4;
+    if (b > 40)  return 5;
+    if (b > 25)  return 6;
+    if (b > 15)  return 7;
+    if (b > 8)   return 8;
+    return 10;
 }
 
-struct Node {
-    State s;
-    int fx, fy;
-    double val;
-};
+// ---------------- (3) Iterative Deepening ----------------
+// 강의 15쪽: 기본 깊이부터 시작해서 시간이 남는 동안 깊이를 1씩 늘림
+int totalExtraPlies = 0;   // 게임 시작부터 ID 로 더 탐색한 깊이의 합 (턴 메시지로 출력)
 
-static Clock::time_point turnStart;
-static inline double elapsedMs() {
-    return chrono::duration<double, milli>(Clock::now() - turnStart).count();
+Move chooseMove(const State &s) {
+    Move moves[256];
+    int n = s.legalMoves(ME, moves);
+
+    int baseDepth = staticDepth(s);
+    int depth = baseDepth;
+    int doneDepth = 0;          // 끝까지 탐색을 마친 가장 깊은 깊이
+    Move best = moves[0];       // 최악의 경우를 대비한 기본값: 첫 번째 합법 수
+    int bestScore = 0;
+    rootBest = moves[0];
+
+    while (true) {
+        try {
+            int bestIndex;
+            int score = searchRoot(s, moves, n, depth, bestIndex);
+            // 이번 반복을 끝까지 마쳤을 때만 최선수를 바꿈 (강의 16쪽: 덜 끝난 반복 값은 믿지 않음)
+            best = moves[bestIndex];
+            bestScore = score;
+            doneDepth = depth;
+            // 최선수를 맨 앞으로 — 다음 반복에서 먼저 탐색 (강의 17쪽 Reordering Root Moves)
+            swap(moves[0], moves[bestIndex]);
+        } catch (int e) {
+            // 시간 초과: 직전 반복의 결과를 사용
+            // 기본 깊이조차 못 끝냈다면, 그 반복에서 끝까지 본 루트 수 중 최선을 씀
+            if (doneDepth == 0) best = rootBest;
+            break;
+        }
+        if (bestScore >= WIN - MAX_PLY || bestScore <= -WIN + MAX_PLY) break;  // 승패가 확정되면 더 볼 필요 없음
+        if (depth >= MAX_PLY - 1) break;
+        depth++;
+    }
+
+    int extra = max(0, doneDepth - baseDepth);   // ID 덕분에 더 본 깊이
+    totalExtraPlies += extra;
+    cerr << "base " << baseDepth << " done " << doneDepth << " extra " << extra
+         << " score " << bestScore << " nodes " << nodes << " time " << elapsed() << endl;
+    return best;
 }
 
-// root 상태에서 limitMs 안에 가장 좋아 보이는 첫 수를 찾아 (outX, outY)에 담는다.
-static void chooseMove(const State &root, double limitMs, int &outX, int &outY) {
-    const int BEAM_WIDTH = 50;
-    const int MAX_PER_CELL = 4;         // 같은 격자칸에서 살아남을 수 있는 최대 후보 수
-
-    vector<Node> layer, nextLayer;
-    layer.push_back({root, root.ax, root.ay, evaluate(root)});
-
-    double bestVal = -1e18;
-    outX = root.ax; outY = root.ay;     // 최악의 경우를 대비한 기본값: 제자리
-
-    int moveX[32], moveY[32];
-
-    for (int depth = 1; depth <= 100; depth++) {
-        nextLayer.clear();
-
-        for (size_t p = 0; p < layer.size(); p++) {
-            if (layer[p].s.status != 0) continue;    // win=1, lose=-1 볼 필요없음
-
-            int m = genMoves(layer[p].s, moveX, moveY);     // Ash가 이동할만한 좌표 넣기
-            for (int i = 0; i < m; i++) {
-                Node child;
-                child.s = layer[p].s;       // 부모 상태를 복사해서 새로운 자직 노드 생성
-                simulate(child.s, moveX[i], moveY[i]);
-                child.fx = (depth == 1) ? moveX[i] : layer[p].fx;   // 첫 수는 depth 1에서만 갱신
-                child.fy = (depth == 1) ? moveY[i] : layer[p].fy;
-                child.val = evaluate(child.s);
-
-                if (child.val > bestVal) {
-                    bestVal = child.val;
-                    outX = child.fx; outY = child.fy;
-                }
-                if (child.s.status == 0) nextLayer.push_back(child);
-            }
-
-            // 시간이 끊기는 순간 바로 지금까지의 최선을 반환한다.
-            if (elapsedMs() > limitMs) return;
-        }
-
-        if (nextLayer.empty()) break;    // 다음 상태가 없으면 탐색 종료
-
-        if ((int)nextLayer.size() > BEAM_WIDTH) {
-            sort(nextLayer.begin(), nextLayer.end(),
-                 [](const Node &a, const Node &b) { return a.val > b.val; });       // 점수 높은순으로 줄 세움
-
-            int cellCount[8 * 5] = {0};
-            vector<Node> picked;
-            // 각 구역별로 4명 이내로 뽑음
-            for (size_t i = 0; i < nextLayer.size() && (int)picked.size() < BEAM_WIDTH; i++) {
-                int cx = min(7, nextLayer[i].s.ax / 2000);      // 가로를 8칸으로 나눔
-                int cy = min(4, nextLayer[i].s.ay / 2000);
-                int cell = cx * 5 + cy;
-                if (cellCount[cell] < MAX_PER_CELL) {
-                    cellCount[cell]++;
-                    picked.push_back(nextLayer[i]);
-                }
-            }
-            // 50명이 안 차면 점수 순으로 남은 후보를 채운다.
-            for (size_t i = 0; i < nextLayer.size() && (int)picked.size() < BEAM_WIDTH; i++) {
-                picked.push_back(nextLayer[i]);
-            }
-            nextLayer.swap(picked);
-        }
-
-        layer.swap(nextLayer);
+// ---------------- 첫 턴 테스트: 초기 위치에서 perft 1~3 출력 ----------------
+void firstTurnTests() {
+    State init = {0, 0};
+    for (int i = 0; i < N * N; i++) {
+        int r = i / N, c = i % N;
+        if ((r + c) % 2 == 0) init.w |= 1ULL << i;     // a8 은 흰 칸 -> 흰 돌
+        else                  init.b |= 1ULL << i;     // 나머지 칸 -> 검은 돌
     }
+    for (int d = 1; d <= 3; d++)
+        cerr << "perft(" << d << ") = " << perft(init, 'w', d) << endl;
+}
+
+// ---------------- 입력 ----------------
+// 보드 한 줄인지 확인 (길이 N, 'w' 'b' '.' 만 포함)
+bool isBoardRow(const string &t) {
+    if ((int)t.size() != N) return false;
+    for (char ch : t) if (ch != 'w' && ch != 'b' && ch != '.') return false;
+    return true;
 }
 
 int main() {
-    initFib();
+    int boardSize;
+    string color;
+    cin >> boardSize >> color;
+    ME = color[0];
+    OPP = (ME == 'w') ? 'b' : 'w';
 
-    long long gameScore = 0;
     bool firstTurn = true;
-
-    // 지난 턴에 내가 계산해 둔 다음 상태 예측값. 이번 턴 입력과 비교해서 (디버깅용).
-    bool hasPrediction = false;
-    State predicted;
-
     while (true) {
-        int x, y;
-        if (!(cin >> x >> y)) break;
-        turnStart = Clock::now();
-
-        State s;
-        s.ax = x; s.ay = y;
-        s.score = gameScore;
-        s.status = 0;
-
-        cin >> s.hn;
-        for (int i = 0; i < s.hn; i++) {
-            int id;
-            cin >> id >> s.hx[i] >> s.hy[i];
-        }
-
-        cin >> s.zn;
-        for (int i = 0; i < s.zn; i++) {
-            int id, curX, curY;
-            cin >> id >> curX >> curY >> s.zx[i] >> s.zy[i];
-        }
-
-        // 지난 턴 예측과 이번 턴 실제 입력이 일치하는지 확인
-        if (hasPrediction) {
-            bool match = (predicted.ax == s.ax && predicted.ay == s.ay &&
-                          predicted.hn == s.hn && predicted.zn == s.zn);
-            for (int i = 0; match && i < s.zn; i++) {
-                if (predicted.zx[i] != s.zx[i] || predicted.zy[i] != s.zy[i]) match = false;
+        State s = {0, 0};
+        string token;
+        int row = 0;
+        // 보드 N 줄을 읽음 (보드 줄이 아닌 토큰은 건너뜀)
+        while (row < N && (cin >> token)) {
+            if (!isBoardRow(token)) continue;
+            for (int c = 0; c < N; c++) {
+                if (token[c] == 'w') s.w |= 1ULL << (row * N + c);
+                if (token[c] == 'b') s.b |= 1ULL << (row * N + c);
             }
-            if (!match) cerr << "ENGINE MISMATCH!" << endl;
+            row++;
+        }
+        if (row < N) break;     // 입력 끝
+        string lastAction;      // 상대의 마지막 수 (첫 턴은 "null")
+        int actionsCount;       // 이번 턴 내 합법 수 개수
+        cin >> lastAction >> actionsCount;
+        turnStart = Clock::now();
+        timeLimit = firstTurn ? FIRST_TIME : TIME_LIMIT;
+        nodes = 0;
+
+        if (firstTurn) {
+            firstTurnTests();
+            // 기본 minimax 와 alpha-beta 가 같은 값을 주는지 확인 (깊이 2)
+            // 깊이 3 minimax 는 가지치기가 없어서 첫 턴 시간을 넘김
+            Move moves[256];
+            int n = s.legalMoves(ME, moves);
+            int mm = -2 * WIN;
+            for (int i = 0; i < n; i++) mm = max(mm, minimax(s.apply(moves[i]), false, 1, 1));
+            int bi;
+            int ab = searchRoot(s, moves, n, 2, bi);
+            cerr << "minimax(2) = " << mm << "  alphabeta(2) = " << ab
+                 << "  time " << elapsed() << "ms" << endl;
         }
 
-        // 첫 턴은 1000ms, 이후는 100ms가 제한 시간이므로 안전 마진을 두고 사용한다.
-        int tx, ty;
-        chooseMove(s, firstTurn ? 900.0 : 85.0, tx, ty);
-        cout << tx << " " << ty << " BRAINS" << endl;
-
-        // 방금 낸 수를 적용한 결과를 다음 턴 검증 및 점수 추적에 쓴다.
-        predicted = s;
-        simulate(predicted, tx, ty);
-        gameScore = predicted.score;
-        hasPrediction = (predicted.status == 0);
+        Move m = chooseMove(s);
+        cout << moveName(m) << " " << totalExtraPlies << endl;   // 수 + 메시지(ID 추가 깊이 합)
         firstTurn = false;
     }
-    return 0;
 }
